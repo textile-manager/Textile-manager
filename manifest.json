@@ -1,0 +1,15 @@
+{
+  "name": "Textile Manager",
+  "short_name": "Textile Manager",
+  "description": "Учёт чеков и тканей сети магазинов штор",
+  "lang": "ru",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#EEEFEA",
+  "theme_color": "#7030A0",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}
