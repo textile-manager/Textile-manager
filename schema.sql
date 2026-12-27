@@ -392,3 +392,30 @@ select o.id, null, btrim(o.comment), o.created_by, o.created_at
   from orders o
  where o.comment is not null and btrim(o.comment) <> ''
    and not exists (select 1 from order_comments c where c.order_id = o.id);
+
+-- ============================================================
+-- Обновление 2.7 (27.12.2026): CloudShop, единицы, услуги.
+-- Выполняется сколько угодно раз.
+-- ============================================================
+alter table products add column if not exists cs_ids     text[]  not null default '{}';
+alter table products add column if not exists cs_codes   text[]  not null default '{}';
+alter table products add column if not exists is_service boolean not null default false;
+
+-- единиц стало шесть: снимаем старые ограничения «м / шт» и ставим новые
+do $$
+declare r record;
+begin
+  for r in
+    select conrelid::regclass as tbl, conname
+      from pg_constraint
+     where contype = 'c'
+       and conrelid in ('products'::regclass, 'order_items'::regclass)
+       and pg_get_constraintdef(oid) like '%unit%'
+  loop
+    execute format('alter table %s drop constraint %I', r.tbl, r.conname);
+  end loop;
+end $$;
+alter table products    add constraint products_unit_check
+  check (unit in ('м','шт','пара','кв.м','упак','компл'));
+alter table order_items add constraint order_items_unit_check
+  check (unit in ('м','шт','пара','кв.м','упак','компл'));
