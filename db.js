@@ -1,6 +1,6 @@
 /* ============================================================
    Textile Manager — слой данных (Supabase)
-   Версия 2.6 · 03.09.2026
+   Версия 2.6.2 · 27.12.2026
 
    Приложение работает с теми же структурами, что и прототип.
    Этот файл отвечает за четыре вещи:
@@ -25,6 +25,14 @@
        у чека, поля замены и поздних позиций, лента комментариев;
      · запись идёт этапами, а не одной пачкой: ссылки между
        записями требуют порядка.
+
+   Что изменилось в 2.6.2:
+     · таблицы читаются страницами (fetchAll): сервер отдаёт не
+       больше 1000 строк за запрос, из-за чего приложение видело
+       только первую тысячу товаров по алфавиту;
+     · товары и остатки пишутся пачками (upsertBatched), а не по
+       одному запросу на строку: импорт тысяч строк из Excel больше
+       не рассыпается на тысячи одновременных запросов.
    ============================================================ */
 
 const TM = window.TM_CONFIG || {};
@@ -109,17 +117,36 @@ function fmtDay(iso){
   return `${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())}`;
 }
 
+/* Чтение таблицы целиком. Сервер отдаёт не больше 1000 строк за запрос
+   (а настройкой проекта предел может быть и меньше), поэтому читаем
+   страницами, пока не придёт пустая. Второй ключ сортировки — id:
+   без него строки с одинаковым временем могли бы попасть на две
+   страницы сразу или не попасть ни на одну. */
+const PAGE_ROWS = 1000;
+async function fetchAll(table, orderBy){
+  const rows = [];
+  for (;;){
+    let q = sb.from(table).select('*');
+    orderBy.forEach(col => { q = q.order(col); });
+    const {data, error} = await q.range(rows.length, rows.length + PAGE_ROWS - 1);
+    if (error) return {data: null, error};
+    if (!data || !data.length) break;
+    rows.push(...data);
+  }
+  return {data: rows, error: null};
+}
+
 async function dbLoadAll(){
   const [st, us, sw, pr, sk, or_, it, ac, cm] = await Promise.all([
-    sb.from('stores').select('*').order('created_at'),
-    sb.from('users').select('*').order('created_at'),
-    sb.from('seamstresses').select('*').order('created_at'),
-    sb.from('products').select('*').order('name'),
-    sb.from('stocks').select('*'),
-    sb.from('orders').select('*').order('created_at'),
-    sb.from('order_items').select('*').order('created_at'),
-    sb.from('order_actions').select('*').order('performed_at'),
-    sb.from('order_comments').select('*').order('created_at'),
+    fetchAll('stores',         ['created_at', 'id']),
+    fetchAll('users',          ['created_at', 'id']),
+    fetchAll('seamstresses',   ['created_at', 'id']),
+    fetchAll('products',       ['name', 'id']),
+    fetchAll('stocks',         ['id']),
+    fetchAll('orders',         ['created_at', 'id']),
+    fetchAll('order_items',    ['created_at', 'id']),
+    fetchAll('order_actions',  ['performed_at', 'id']),
+    fetchAll('order_comments', ['created_at', 'id']),
   ]);
 
   const userRows = pick(us.data, us.error);
@@ -139,12 +166,13 @@ async function dbLoadAll(){
   }));
 
   const stockRows = pick(sk.data, sk.error);
-  const products = pick(pr.data, pr.error).map(p => {
-    const stocks = {};
-    stockRows.filter(r => r.product_id === p.id)
-             .forEach(r => { stocks[r.store_id] = (r.pieces || []).map(Number); });
-    return {id:p.id, name:p.name, unit:p.unit, stocks};
+  const stocksOf = new Map();          // товар → его остатки: товаров тысячи, перебор был бы долгим
+  stockRows.forEach(r => {
+    if (!stocksOf.has(r.product_id)) stocksOf.set(r.product_id, {});
+    stocksOf.get(r.product_id)[r.store_id] = (r.pieces || []).map(Number);
   });
+  const products = pick(pr.data, pr.error).map(p =>
+    ({id:p.id, name:p.name, unit:p.unit, stocks: stocksOf.get(p.id) || {}}));
 
   const items    = pick(it.data, it.error);
   const actions  = pick(ac.data, ac.error);
@@ -212,6 +240,25 @@ async function dbSyncDiff(before, after, stageOf){
     });
   }
 
+  /* Запись многих строк одной таблицы пачками. Если пачку отклонили
+     (например, одно название уже занято), её строки отправляются по
+     одной — чтобы из-за одной плохой строки не пропали остальные. */
+  const BATCH_ROWS = 200;
+  function upsertBatched(table, rows, onConflict, label){
+    const jobs = [];
+    for (let i = 0; i < rows.length; i += BATCH_ROWS){
+      const part = rows.slice(i, i + BATCH_ROWS);
+      jobs.push((async () => {
+        const res = await sb.from(table).upsert(part, {onConflict});
+        if (!res.error || part.length === 1) return res;
+        const single = await Promise.all(part.map(r => sb.from(table).upsert(r, {onConflict})));
+        single.forEach(r => { if (r.error) errs.push({label, error: r.error}); });
+        return {error: null};
+      })());
+    }
+    return jobs;
+  }
+
   /* ---- этап 1: справочники ---- */
   const j1 = [];
 
@@ -240,26 +287,29 @@ async function dbSyncDiff(before, after, stageOf){
     j1.push(sb.from('seamstresses').update({is_active:false}).eq('id', s.id)); });
 
   const b4 = byId(before.products), a4 = byId(after.products);
+  const prodRows = [];
   after.products.forEach(p => { const q = b4.get(p.id);
     if (!q || q.name !== p.name || q.unit !== p.unit)
-      j1.push(sb.from('products').upsert({id:p.id, name:p.name, unit:p.unit}, {onConflict:'id'})); });
+      prodRows.push({id:p.id, name:p.name, unit:p.unit}); });
+  j1.push(...upsertBatched('products', prodRows, 'id', 'справочники'));
 
   await run(j1, 'справочники');
 
   /* ---- этап 2: остатки, затем удаление товаров ---- */
-  const j2 = [];
+  const j2 = [], stockRowsOut = [];
   after.products.forEach(p => {
     const prev = b4.get(p.id), prevStocks = prev ? prev.stocks : {};
     Object.keys(p.stocks).forEach(sid => {
       if (!same(prevStocks[sid], p.stocks[sid]))
-        j2.push(sb.from('stocks').upsert({product_id:p.id, store_id:sid, pieces:p.stocks[sid],
-          updated_by: myUserId, updated_at:new Date().toISOString()}, {onConflict:'product_id,store_id'}));
+        stockRowsOut.push({product_id:p.id, store_id:sid, pieces:p.stocks[sid],
+          updated_by: myUserId, updated_at:new Date().toISOString()});
     });
     Object.keys(prevStocks).forEach(sid => {
       if (!(sid in p.stocks))
         j2.push(sb.from('stocks').delete().eq('product_id', p.id).eq('store_id', sid));
     });
   });
+  j2.push(...upsertBatched('stocks', stockRowsOut, 'product_id,store_id', 'остатки'));
   before.products.forEach(p => { if (!a4.has(p.id)) j2.push(sb.from('products').delete().eq('id', p.id)); });
   await run(j2, 'остатки');
 
