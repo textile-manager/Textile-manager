@@ -1,6 +1,6 @@
 /* ============================================================
    Textile Manager — слой данных (Supabase)
-   Версия 2.6.2 · 27.12.2026
+   Версия 2.7 · 27.12.2026
 
    Приложение работает с теми же структурами, что и прототип.
    Этот файл отвечает за четыре вещи:
@@ -33,6 +33,15 @@
      · товары и остатки пишутся пачками (upsertBatched), а не по
        одному запросу на строку: импорт тысяч строк из Excel больше
        не рассыпается на тысячи одновременных запросов.
+
+   Что изменилось в 2.7 (приложение 2.7 к спецификации):
+     · у товара появились список ID и кодов CloudShop и признак
+       услуги (колонки cs_ids, cs_codes, is_service);
+     · удалённые товары удаляются первыми, до записи остальных:
+       иначе переименование упирается в занятое название;
+     · пачка, которую отклонили, дозаписывается по одной строке
+       по очереди, с повтором для неудавшихся;
+     · правки существующих товаров пишутся раньше новых товаров.
    ============================================================ */
 
 const TM = window.TM_CONFIG || {};
@@ -172,7 +181,8 @@ async function dbLoadAll(){
     stocksOf.get(r.product_id)[r.store_id] = (r.pieces || []).map(Number);
   });
   const products = pick(pr.data, pr.error).map(p =>
-    ({id:p.id, name:p.name, unit:p.unit, stocks: stocksOf.get(p.id) || {}}));
+    ({id:p.id, name:p.name, unit:p.unit, stocks: stocksOf.get(p.id) || {},
+      csIds: p.cs_ids || [], csCodes: p.cs_codes || [], service: !!p.is_service}));
 
   const items    = pick(it.data, it.error);
   const actions  = pick(ac.data, ac.error);
@@ -245,19 +255,39 @@ async function dbSyncDiff(before, after, stageOf){
      одной — чтобы из-за одной плохой строки не пропали остальные. */
   const BATCH_ROWS = 200;
   function upsertBatched(table, rows, onConflict, label){
+    /* отклонённую пачку делим пополам, пока не найдём строки, из-за которых её отклонили */
+    async function put(part){
+      const res = await sb.from(table).upsert(part, {onConflict});
+      if (!res.error) return [];
+      if (part.length === 1) return [{row: part[0], error: res.error}];
+      const mid = part.length >> 1;
+      return (await put(part.slice(0, mid))).concat(await put(part.slice(mid)));
+    }
     const jobs = [];
     for (let i = 0; i < rows.length; i += BATCH_ROWS){
       const part = rows.slice(i, i + BATCH_ROWS);
       jobs.push((async () => {
-        const res = await sb.from(table).upsert(part, {onConflict});
-        if (!res.error || part.length === 1) return res;
-        const single = await Promise.all(part.map(r => sb.from(table).upsert(r, {onConflict})));
-        single.forEach(r => { if (r.error) errs.push({label, error: r.error}); });
+        let bad = await put(part);
+        if (bad.length && bad.length < part.length){        // остальные строки могли освободить занятое название
+          const again = [];
+          for (const b of bad){
+            const one = await sb.from(table).upsert(b.row, {onConflict});
+            if (one.error) again.push({row: b.row, error: one.error});
+          }
+          bad = again;
+        }
+        bad.forEach(b => errs.push({label, error: b.error}));
         return {error: null};
       })());
     }
     return jobs;
   }
+
+  /* ---- этап 0: удалённые товары (остатки уходят каскадом) ---- */
+  const b4 = byId(before.products), a4 = byId(after.products);
+  const j0 = [];
+  before.products.forEach(p => { if (!a4.has(p.id)) j0.push(sb.from('products').delete().eq('id', p.id)); });
+  await run(j0, 'справочники');
 
   /* ---- этап 1: справочники ---- */
   const j1 = [];
@@ -286,17 +316,21 @@ async function dbSyncDiff(before, after, stageOf){
   before.seamstresses.forEach(s => { if (!a3.has(s.id) && !s.noSewing)
     j1.push(sb.from('seamstresses').update({is_active:false}).eq('id', s.id)); });
 
-  const b4 = byId(before.products), a4 = byId(after.products);
-  const prodRows = [];
+  /* товары: сначала правки существующих, потом новые — новому товару может
+     понадобиться название, которое освобождает переименование старого */
+  const prodUpd = [], prodNew = [];
+  const cs = p => ({ids: p.csIds || [], codes: p.csCodes || [], service: !!p.service});
   after.products.forEach(p => { const q = b4.get(p.id);
-    if (!q || q.name !== p.name || q.unit !== p.unit)
-      prodRows.push({id:p.id, name:p.name, unit:p.unit}); });
-  j1.push(...upsertBatched('products', prodRows, 'id', 'справочники'));
+    if (!q || q.name !== p.name || q.unit !== p.unit || !same(cs(q), cs(p)))
+      (q ? prodUpd : prodNew).push({id:p.id, name:p.name, unit:p.unit,
+                     cs_ids: p.csIds || [], cs_codes: p.csCodes || [], is_service: !!p.service}); });
+  await run(upsertBatched('products', prodUpd, 'id', 'справочники'), 'справочники');
+  j1.push(...upsertBatched('products', prodNew, 'id', 'справочники'));
 
   await run(j1, 'справочники');
 
   /* ---- этап 2: остатки, затем удаление товаров ---- */
-  const j2 = [], stockRowsOut = [];
+  const j2 = [], stockRowsOut = [], stockDel = {};
   after.products.forEach(p => {
     const prev = b4.get(p.id), prevStocks = prev ? prev.stocks : {};
     Object.keys(p.stocks).forEach(sid => {
@@ -305,12 +339,15 @@ async function dbSyncDiff(before, after, stageOf){
           updated_by: myUserId, updated_at:new Date().toISOString()});
     });
     Object.keys(prevStocks).forEach(sid => {
-      if (!(sid in p.stocks))
-        j2.push(sb.from('stocks').delete().eq('product_id', p.id).eq('store_id', sid));
+      if (!(sid in p.stocks)){ if (!stockDel[sid]) stockDel[sid] = []; stockDel[sid].push(p.id); }
     });
   });
+  /* снятые остатки удаляются пачками по магазину, а не по одному запросу на товар */
+  Object.keys(stockDel).forEach(sid => {
+    for (let i = 0; i < stockDel[sid].length; i += 100)
+      j2.push(sb.from('stocks').delete().eq('store_id', sid).in('product_id', stockDel[sid].slice(i, i + 100)));
+  });
   j2.push(...upsertBatched('stocks', stockRowsOut, 'product_id,store_id', 'остатки'));
-  before.products.forEach(p => { if (!a4.has(p.id)) j2.push(sb.from('products').delete().eq('id', p.id)); });
   await run(j2, 'остатки');
 
   /* ---- этап 3: чеки ---- */
